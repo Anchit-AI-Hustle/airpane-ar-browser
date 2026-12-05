@@ -1,5 +1,7 @@
 mediapipe>=1.2.3
-opencv-python>=5.1.0.95
+# OpenCV 5.1 has macOS 15+ wheels. Keep the existing wheel floor on older macOS.
+opencv-python>=5.0.0.93,<5.1; platform_system == "Darwin" and platform_release < "24"
+opencv-python>=5.1.0.95; platform_system != "Darwin" or platform_release >= "24"
 pynput>=1.8.2
 numpy
 certifi
