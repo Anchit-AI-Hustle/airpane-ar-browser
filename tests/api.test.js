@@ -6,6 +6,37 @@ const check = require("../api/check");
 const session = require("../api/session");
 const { Readable } = require("node:stream");
 
+// Serve deterministic fixture responses at the outbound fetch boundary, only in this test
+// process. A public IPv4 literal keeps fixture checks independent of DNS; nothing is
+// actually sent to that address. Everything outside these two fixtures uses real safeFetch.
+const fixtureOrigin = "https://8.8.8.8";
+const fixturePage = fixtureOrigin + "/airpane-test/page.html";
+const fixturePdf = fixtureOrigin + "/airpane-test/document.pdf";
+const fixturePdfBytes = Buffer.from("%PDF-1.4\n% Airpane test fixture\n%%EOF\n");
+const lib = require("../api/_lib");
+const realSafeFetch = lib.safeFetch;
+let reader, page, file;
+try {
+  lib.safeFetch = (url, options) => {
+    if (url === fixturePage) {
+      return Promise.resolve(new Response(`<!doctype html><html><head><title>Airpane fixture</title>
+        <link rel="stylesheet" href="styles.css"><script>void 0</script></head>
+        <body><h1>Airpane fixture</h1><p onclick="return false">Example text</p>
+        <a href="javascript:void(0)">Inert example</a></body></html>`,
+        { headers: { "content-type": "text/html; charset=utf-8" } }));
+    }
+    if (url === fixturePdf) {
+      return Promise.resolve(new Response(fixturePdfBytes, { headers: { "content-type": "application/pdf" } }));
+    }
+    return realSafeFetch(url, options);
+  };
+  reader = require("../api/reader");
+  page = require("../api/page");
+  file = require("../api/file");
+} finally {
+  lib.safeFetch = realSafeFetch;
+}
+
 function call(handler, { method = "GET", url = "/", body } = {}) {
   return new Promise((resolve) => {
     const req = Readable.from(body ? [JSON.stringify(body)] : []);
@@ -94,7 +125,6 @@ async function t(name, fn) { try { await fn(); pass++; console.log("ok  ", name)
     try { const r = await call(session, { method: "POST", body: { url: "https://www.google.com" } }); assert.equal(r.status, 502); assert.equal(r.body.error, "bad key"); }
     finally { global.fetch = real; }
   });
-  const reader = require("../api/reader");
   await t("reader: missing url -> 400", async () => assert.equal((await call(reader, { url: "/api/reader" })).status, 400));
   await t("reader: private host refused (SSRF)", async () => assert.equal((await call(reader, { url: "/api/reader?url=" + encodeURIComponent("http://127.0.0.1/") })).status, 422));
   await t("reader: an article becomes headings, text and working links", async () => {
@@ -109,7 +139,6 @@ async function t(name, fn) { try { await fn(); pass++; console.log("ok  ", name)
     assert.equal(r.status, 200);
     assert.ok(r.body.blocks.flatMap((b) => b.runs).filter((x) => x.href).length > 30);
   });
-  const page = require("../api/page");
   const callRaw = (handler, url) => new Promise((resolve) => {
     const req = Readable.from([]); Object.assign(req, { method: "GET", url });
     const res = { headers: {}, statusCode: 200, setHeader(k, v) { this.headers[k.toLowerCase()] = v; }, end(s) { resolve({ status: this.statusCode, text: Buffer.isBuffer(s) ? s.toString("latin1") : String(s), headers: this.headers }); } };
@@ -117,20 +146,22 @@ async function t(name, fn) { try { await fn(); pass++; console.log("ok  ", name)
   });
   await t("page: missing url -> 400", async () => assert.equal((await callRaw(page, "/api/page")).status, 400));
   await t("page: private host refused (SSRF)", async () => assert.equal((await callRaw(page, "/api/page?url=" + encodeURIComponent("http://169.254.169.254/"))).status, 422));
-  await t("page: the real page keeps its own styles, with every script and handler removed", async () => {
-    const r = await callRaw(page, "/api/page?url=" + encodeURIComponent("https://anchit-tandon.com"));
+  await t("page: the fixture keeps its own styles, with every script and handler removed", async () => {
+    const r = await callRaw(page, "/api/page?url=" + encodeURIComponent(fixturePage));
     assert.equal(r.status, 200, r.text.slice(0, 200));
     assert.match(r.headers["content-type"], /text\/html/);
-    assert.match(decodeURIComponent(r.headers["x-final-url"]), /^https:\/\/anchit-tandon\.com/);
-    assert.match(r.text, /<base href="https:\/\/anchit-tandon\.com/);
-    assert.match(r.text, /<link[^>]+stylesheet|<style/i);
+    assert.equal(decodeURIComponent(r.headers["x-final-url"]), fixturePage);
+    assert.ok(r.text.includes(`<base href="${fixturePage}">`));
+    assert.match(r.text, /<link[^>]+stylesheet[^>]+styles\.css/i);
+    assert.match(r.text, /<h1>Airpane fixture<\/h1>/);
     assert.doesNotMatch(r.text, /<script/i);
     assert.doesNotMatch(r.text, /\son(click|load|error|mouseover)\s*=/i);
     assert.doesNotMatch(r.text, /href\s*=\s*["']\s*javascript:/i);
   });
   await t("page: a PDF is flagged so the display can draw it", async () => {
-    const r = await callRaw(page, "/api/page?url=" + encodeURIComponent("https://anchit-tandon.com/assets/resume.pdf"));
+    const r = await callRaw(page, "/api/page?url=" + encodeURIComponent(fixturePdf));
     assert.equal(r.status, 200); assert.equal(r.headers["x-airpane-kind"], "pdf");
+    assert.match(r.headers["content-type"], /application\/json/);
     assert.equal(JSON.parse(r.text).pdf, true);
   });
   await t("page: Wikipedia gets its phone layout on narrow screens only", async () => {
@@ -139,15 +170,14 @@ async function t(name, fn) { try { await fn(); pass++; console.log("ok  ", name)
     const w = await callRaw(page, "/api/page?w=1200&url=" + encodeURIComponent("https://en.wikipedia.org/wiki/Hologram"));
     assert.doesNotMatch(decodeURIComponent(w.headers["x-final-url"]), /useskin/);
   });
-  const file = require("../api/file");
   await t("file: serves a PDF, refuses web pages and private hosts", async () => {
-    const r = await callRaw(file, "/api/file?url=" + encodeURIComponent("https://anchit-tandon.com/assets/resume.pdf"));
+    const r = await callRaw(file, "/api/file?url=" + encodeURIComponent(fixturePdf));
     assert.equal(r.status, 200); assert.equal(r.headers["content-type"], "application/pdf");
-    assert.equal((await callRaw(file, "/api/file?url=" + encodeURIComponent("https://example.com/"))).status, 415);
+    assert.equal(r.text, fixturePdfBytes.toString("latin1"));
+    assert.equal((await callRaw(file, "/api/file?url=" + encodeURIComponent(fixturePage))).status, 415);
     assert.equal((await callRaw(file, "/api/file?url=" + encodeURIComponent("http://127.0.0.1/x.pdf"))).status, 422);
   });
   // ---------- public-exposure hardening ----------
-  const lib = require("../api/_lib");
   await t("SSRF: private addresses written in any IPv6 form are refused", () => {
     for (const ip of ["::ffff:7f00:1", "::ffff:a9fe:a9fe", "::7f00:1", "::127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "fec0::1", "fe80::1%eth0", "ff02::1", "2001::1", "198.18.0.1", "192.0.0.8", "100::1", "not-an-ip"]) assert.equal(lib.isPrivateIp(ip), true, ip);
     for (const ip of ["2a00:1450:4009:81f::200e", "64:ff9b::808:808", "::ffff:8.8.8.8"]) assert.equal(lib.isPrivateIp(ip), false, ip);
@@ -203,7 +233,7 @@ async function t(name, fn) { try { await fn(); pass++; console.log("ok  ", name)
     assert.equal(r.headers["x-frame-options"], "DENY");
   });
   await t("file: a PDF downloads rather than showing on Airpane's address", async () => {
-    const r = await callRaw(file, "/api/file?url=" + encodeURIComponent("https://anchit-tandon.com/assets/resume.pdf"));
+    const r = await callRaw(file, "/api/file?url=" + encodeURIComponent(fixturePdf));
     assert.equal(r.headers["content-disposition"], "attachment");
     assert.match(r.headers["content-security-policy"], /^sandbox/);
   });
